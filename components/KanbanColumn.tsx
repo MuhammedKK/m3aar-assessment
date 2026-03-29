@@ -67,9 +67,17 @@ export default function KanbanColumn({ column, searchQuery }: KanbanColumnProps)
     isError,
   } = useColumnTasks(column, searchQuery);
 
-  // Flatten all pages into a single list of tasks
-  const tasks = data?.pages.flatMap((p) => p.data) ?? [];
-  const total = data?.pages[0]?.total ?? 0;
+  // Flatten all pages into a single list, deduplicating by id in case
+  // optimistic updates temporarily produce duplicates during refetch.
+  const seen = new Set<number>();
+  const tasks = (data?.pages.flatMap((p) => p.data) ?? []).filter((t) => {
+    if (seen.has(t.id)) return false;
+    seen.add(t.id);
+    return true;
+  });
+
+  // Use the max total across all pages (the most recent server value)
+  const total = Math.max(...(data?.pages.map((p) => p.total) ?? [0]));
 
   // ── Infinite Scroll via IntersectionObserver ─────────────────────────────
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -169,8 +177,8 @@ export default function KanbanColumn({ column, searchQuery }: KanbanColumnProps)
               transition: "background-color 0.2s",
             }}
           >
-            {/* Loading skeletons */}
-            {isLoading &&
+            {/* Loading skeletons — only on first load, not on background refetch */}
+            {isLoading && tasks.length === 0 &&
               Array.from({ length: 3 }).map((_, i) => (
                 <Skeleton
                   key={i}
