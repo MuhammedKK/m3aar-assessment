@@ -1,5 +1,7 @@
 # Kanban Board
 
+**Live Demo:** https://kanban-board-five-inky.vercel.app
+
 A Kanban-style ToDo list application built with Next.js, React Query, Zustand, and Material UI.
 
 ## Features
