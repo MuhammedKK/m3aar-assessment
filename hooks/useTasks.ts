@@ -1,6 +1,3 @@
-/**
- * React Query hooks for all task CRUD operations and infinite scroll pagination.
- */
 "use client";
 
 import {
@@ -20,15 +17,15 @@ import type { Column, Task, CreateTaskPayload, UpdateTaskPayload } from "@/types
 const TASKS_PER_PAGE = 5;
 
 type PageData = { data: Task[]; total: number };
+type CacheData = InfiniteData<PageData>;
 
-// ─── Query Keys ────────────────────────────────────────────────────────────────
 export const taskKeys = {
   all: ["tasks"] as const,
   byColumn: (column: Column, search: string) =>
     ["tasks", column, search] as const,
 };
 
-// ─── Infinite Query ─────────────────────────────────────────────────────────────
+// ─── Infinite Query ────────────────────────────────────────────────────────────
 export function useColumnTasks(column: Column, search: string) {
   return useInfiniteQuery({
     queryKey: taskKeys.byColumn(column, search),
@@ -36,146 +33,223 @@ export function useColumnTasks(column: Column, search: string) {
       fetchTasksByColumn(column, pageParam as number, TASKS_PER_PAGE, search),
     initialPageParam: 1,
     getNextPageParam: (lastPage, allPages) => {
-      // Use the total from the last page to determine if there are more pages.
-      // Compare how many items we have fetched vs. the total on the server.
       const fetched = allPages.reduce((acc, p) => acc + p.data.length, 0);
       return fetched < lastPage.total ? allPages.length + 1 : undefined;
     },
-    // Keep previous pages while refetching so tasks never disappear during refresh
     placeholderData: (prev) => prev,
-    staleTime: 0, // always revalidate when invalidated
+    staleTime: 1000 * 60 * 5, // 5 min — don't auto-refetch and overwrite local state
   });
 }
 
-// Helper: invalidate all task queries (one call, no race conditions)
-function invalidateAll(queryClient: ReturnType<typeof useQueryClient>) {
-  return queryClient.invalidateQueries({ queryKey: taskKeys.all });
+// ─── Cache helpers ─────────────────────────────────────────────────────────────
+
+/** Update every cached query that matches a column predicate */
+function setColumnCache(
+  queryClient: ReturnType<typeof useQueryClient>,
+  columnPredicate: (col: Column) => boolean,
+  updater: (old: CacheData) => CacheData
+) {
+  queryClient.setQueriesData<CacheData>(
+    {
+      predicate: (q) =>
+        Array.isArray(q.queryKey) &&
+        q.queryKey[0] === "tasks" &&
+        columnPredicate(q.queryKey[1] as Column),
+    },
+    (old) => (old ? updater(old) : old)
+  );
 }
 
-// ─── Create Task ─────────────────────────────────────────────────────────────
+/** Add a task to the first page of a column cache */
+function cacheAddTask(
+  queryClient: ReturnType<typeof useQueryClient>,
+  task: Task
+) {
+  setColumnCache(
+    queryClient,
+    (col) => col === task.column,
+    (old) => ({
+      ...old,
+      pages: old.pages.map((page, i) =>
+        i === 0
+          ? { data: [task, ...page.data], total: page.total + 1 }
+          : page
+      ),
+    })
+  );
+}
+
+/** Remove a task from all column caches */
+function cacheRemoveTask(
+  queryClient: ReturnType<typeof useQueryClient>,
+  id: number
+) {
+  setColumnCache(
+    queryClient,
+    () => true,
+    (old) => ({
+      ...old,
+      pages: old.pages.map((page) => ({
+        data: page.data.filter((t) => t.id !== id),
+        total: page.data.some((t) => t.id === id)
+          ? Math.max(0, page.total - 1)
+          : page.total,
+      })),
+    })
+  );
+}
+
+/** Update a task in-place within its current column cache */
+function cacheUpdateTask(
+  queryClient: ReturnType<typeof useQueryClient>,
+  updated: Task
+) {
+  setColumnCache(
+    queryClient,
+    () => true,
+    (old) => ({
+      ...old,
+      pages: old.pages.map((page) => ({
+        ...page,
+        data: page.data.map((t) => (t.id === updated.id ? updated : t)),
+      })),
+    })
+  );
+}
+
+/** Move a task from source column to target column in cache */
+function cacheMoveTask(
+  queryClient: ReturnType<typeof useQueryClient>,
+  task: Task,
+  targetColumn: Column
+) {
+  const updatedTask: Task = { ...task, column: targetColumn };
+
+  // Remove from source
+  cacheRemoveTask(queryClient, task.id);
+
+  // Add to target first page
+  setColumnCache(
+    queryClient,
+    (col) => col === targetColumn,
+    (old) => ({
+      ...old,
+      pages: old.pages.map((page, i) =>
+        i === 0
+          ? { data: [updatedTask, ...page.data], total: page.total + 1 }
+          : page
+      ),
+    })
+  );
+}
+
+/** Snapshot all task caches (for rollback) */
+function snapshotAll(queryClient: ReturnType<typeof useQueryClient>) {
+  return queryClient.getQueriesData<CacheData>({ queryKey: taskKeys.all });
+}
+
+/** Restore a snapshot */
+function restoreSnapshot(
+  queryClient: ReturnType<typeof useQueryClient>,
+  snapshot: ReturnType<typeof snapshotAll>
+) {
+  snapshot.forEach(([key, data]) => queryClient.setQueryData(key, data));
+}
+
+// ─── Create Task ───────────────────────────────────────────────────────────────
 export function useCreateTask() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: CreateTaskPayload) => createTask(payload),
-    onSuccess: () => {
-      // Single invalidation — refreshes every column in one shot
-      invalidateAll(queryClient);
+    onSuccess: (newTask) => {
+      // Server gave us the task with its real ID — add it directly to the cache
+      cacheAddTask(queryClient, newTask);
     },
   });
 }
 
-// ─── Update Task ─────────────────────────────────────────────────────────────
+// ─── Update Task (edit dialog) ─────────────────────────────────────────────────
 export function useUpdateTask() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: UpdateTaskPayload) => updateTask(payload),
-    onSuccess: () => {
-      invalidateAll(queryClient);
+    onMutate: async (payload) => {
+      await queryClient.cancelQueries({ queryKey: taskKeys.all });
+      const snapshot = snapshotAll(queryClient);
+
+      // Find current task in cache to build the updated version
+      let current: Task | undefined;
+      snapshot.forEach(([, d]) => {
+        const data = d as CacheData | undefined;
+        data?.pages.forEach((p) => {
+          const found = p.data.find((t) => t.id === payload.id);
+          if (found) current = found;
+        });
+      });
+
+      if (current) {
+        const updated: Task = { ...current, ...payload };
+        if (updated.column !== current.column) {
+          // Column changed — treat like a move
+          cacheMoveTask(queryClient, current, updated.column);
+        } else {
+          cacheUpdateTask(queryClient, updated);
+        }
+      }
+
+      return { snapshot };
     },
+    onError: (_e, _v, ctx) => restoreSnapshot(queryClient, ctx!.snapshot),
   });
 }
 
-// ─── Delete Task ─────────────────────────────────────────────────────────────
+// ─── Delete Task ───────────────────────────────────────────────────────────────
 export function useDeleteTask() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: number) => deleteTask(id),
-    onSuccess: () => {
-      invalidateAll(queryClient);
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({ queryKey: taskKeys.all });
+      const snapshot = snapshotAll(queryClient);
+      cacheRemoveTask(queryClient, id);
+      return { snapshot };
     },
+    onError: (_e, _v, ctx) => restoreSnapshot(queryClient, ctx!.snapshot),
   });
 }
 
-// ─── Drag & Drop Column Move ───────────────────────────────────────────────────
+// ─── Move Task (drag & drop) ───────────────────────────────────────────────────
 export function useMoveTask() {
   const queryClient = useQueryClient();
-
   return useMutation({
     mutationFn: (payload: UpdateTaskPayload) => updateTask(payload),
-
     onMutate: async ({ id, column: targetColumn }) => {
       if (!targetColumn) return;
 
-      // Stop any in-flight refetches so they don't overwrite our optimistic data
       await queryClient.cancelQueries({ queryKey: taskKeys.all });
+      const snapshot = snapshotAll(queryClient);
 
-      // Snapshot everything for rollback on error
-      const snapshot = queryClient.getQueriesData<InfiniteData<PageData>>({
-        queryKey: taskKeys.all,
-      });
-
-      // ── Step 1: find the task and its current (source) column ──────────────
-      let movedTask: Task | undefined;
-
-      snapshot.forEach(([, data]) => {
-        const d = data as InfiniteData<PageData> | undefined;
-        if (!d || movedTask) return;
-        d.pages.forEach((page) => {
-          const found = page.data.find((t) => t.id === id);
-          if (found) movedTask = found;
+      // Find the dragged task in the cache
+      let draggedTask: Task | undefined;
+      snapshot.forEach(([, d]) => {
+        const data = d as CacheData | undefined;
+        data?.pages.forEach((p) => {
+          const found = p.data.find((t) => t.id === id);
+          if (found) draggedTask = found;
         });
       });
 
-      if (!movedTask) return { snapshot };
-
-      const updatedTask: Task = { ...movedTask, column: targetColumn };
-      const sourceColumn = movedTask.column;
-
-      // ── Step 2: remove task from every page of every SOURCE-column query ───
-      queryClient.setQueriesData<InfiniteData<PageData>>(
-        {
-          predicate: (q) =>
-            Array.isArray(q.queryKey) &&
-            q.queryKey[0] === "tasks" &&
-            q.queryKey[1] === sourceColumn,
-        },
-        (old) => {
-          if (!old) return old;
-          return {
-            ...old,
-            pages: old.pages.map((page) => ({
-              ...page,
-              data: page.data.filter((t) => t.id !== id),
-              total: Math.max(0, page.total - 1),
-            })),
-          };
-        }
-      );
-
-      // ── Step 3: prepend task to the first page of every TARGET-column query ─
-      queryClient.setQueriesData<InfiniteData<PageData>>(
-        {
-          predicate: (q) =>
-            Array.isArray(q.queryKey) &&
-            q.queryKey[0] === "tasks" &&
-            q.queryKey[1] === targetColumn,
-        },
-        (old) => {
-          if (!old) return old;
-          return {
-            ...old,
-            pages: old.pages.map((page, i) =>
-              i === 0
-                ? { ...page, data: [updatedTask, ...page.data], total: page.total + 1 }
-                : page
-            ),
-          };
-        }
-      );
+      if (draggedTask && draggedTask.column !== targetColumn) {
+        cacheMoveTask(queryClient, draggedTask, targetColumn);
+      }
 
       return { snapshot };
     },
-
-    onError: (_err, _vars, context) => {
-      // Roll back every touched query to its pre-mutation snapshot
-      context?.snapshot?.forEach(([queryKey, data]) => {
-        queryClient.setQueryData(queryKey, data);
-      });
-    },
-
-    onSettled: () => {
-      // Always sync with the server after the mutation settles
-      invalidateAll(queryClient);
-    },
+    // On error: revert optimistic change
+    onError: (_e, _v, ctx) => restoreSnapshot(queryClient, ctx!.snapshot),
+    // IMPORTANT: No onSettled refetch — the in-memory server on Vercel is
+    // stateless across Lambda invocations. Refetching would overwrite the
+    // correct local state with stale seed data from a cold instance.
+    // The React Query cache IS the source of truth within a session.
   });
 }
