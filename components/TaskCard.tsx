@@ -1,30 +1,19 @@
 "use client";
 
-import {
-  Card,
-  CardContent,
-  CardActions,
-  Typography,
-  IconButton,
-  Chip,
-  Box,
-} from "@mui/material";
+import { Card, CardContent, CardActions, Typography, IconButton, Chip, Box } from "@mui/material";
 import EditIcon from "@mui/icons-material/Edit";
 import DeleteIcon from "@mui/icons-material/Delete";
 import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import { Draggable } from "@hello-pangea/dnd";
 import type { Task, Column } from "@/types";
 import { useKanbanStore } from "@/store/useKanbanStore";
-import { useDeleteTask } from "@/hooks/useTasks";
 
-// Chip color mapping per column
-const chipColors: Record<Column, "warning" | "info" | "secondary" | "success"> =
-  {
-    backlog: "warning",
-    in_progress: "info",
-    review: "secondary",
-    done: "success",
-  };
+const chipColors: Record<Column, "warning" | "info" | "secondary" | "success"> = {
+  backlog: "warning",
+  in_progress: "info",
+  review: "secondary",
+  done: "success",
+};
 
 const chipLabels: Record<Column, string> = {
   backlog: "TODO",
@@ -40,7 +29,7 @@ interface TaskCardProps {
 
 export default function TaskCard({ task, index }: TaskCardProps) {
   const openEditDialog = useKanbanStore((s) => s.openEditDialog);
-  const { mutate: deleteTask, isPending } = useDeleteTask();
+  const openDeleteConfirm = useKanbanStore((s) => s.openDeleteConfirm);
 
   return (
     <Draggable draggableId={String(task.id)} index={index}>
@@ -61,24 +50,12 @@ export default function TaskCard({ task, index }: TaskCardProps) {
           }}
         >
           <CardContent sx={{ pb: 0, pt: 1.5, px: 2 }}>
-            {/* Drag handle row */}
-            <Box
-              sx={{ display: "flex", alignItems: "center", mb: 0.5 }}
-              {...provided.dragHandleProps}
-            >
-              <DragIndicatorIcon
-                sx={{ color: "grey.400", fontSize: 18, mr: 0.5 }}
-              />
-              <Typography
-                variant="subtitle2"
-                fontWeight={700}
-                sx={{ flex: 1, lineHeight: 1.3 }}
-              >
+            <Box sx={{ display: "flex", alignItems: "center", mb: 0.5 }} {...provided.dragHandleProps}>
+              <DragIndicatorIcon sx={{ color: "grey.400", fontSize: 18, mr: 0.5 }} />
+              <Typography variant="subtitle2" fontWeight={700} sx={{ flex: 1, lineHeight: 1.3 }}>
                 {task.title}
               </Typography>
             </Box>
-
-            {/* Description */}
             <Typography
               variant="body2"
               color="text.secondary"
@@ -95,15 +72,12 @@ export default function TaskCard({ task, index }: TaskCardProps) {
           </CardContent>
 
           <CardActions sx={{ px: 2, pt: 1, pb: 1.5, justifyContent: "space-between" }}>
-            {/* Column badge */}
             <Chip
               label={chipLabels[task.column]}
               color={chipColors[task.column]}
               size="small"
               sx={{ fontWeight: 600, fontSize: "0.65rem", height: 20 }}
             />
-
-            {/* Action buttons */}
             <Box>
               <IconButton
                 size="small"
@@ -114,8 +88,7 @@ export default function TaskCard({ task, index }: TaskCardProps) {
               </IconButton>
               <IconButton
                 size="small"
-                disabled={isPending}
-                onClick={() => deleteTask(task.id)}
+                onClick={() => openDeleteConfirm(task)}
                 sx={{ color: "grey.600", "&:hover": { color: "error.main" } }}
               >
                 <DeleteIcon sx={{ fontSize: 16 }} />
